@@ -1,0 +1,119 @@
+name: Diplomka Android ARM64 build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'shared/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - '.github/workflows/android-build.yml'
+
+concurrency:
+  group: diplomka-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Android ARM64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12266719
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+
+      - name: Install SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager \
+            'platforms;android-35' \
+            'build-tools;35.0.0' \
+            'ndk;30.0.16248370' \
+            'cmake;3.22.1'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Download MobileNet-SSD model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL_DIR="$GITHUB_WORKSPACE/app/src/main/assets/dnn"
+          mkdir -p "$MODEL_DIR"
+          curl --fail --location --retry 4 \
+            'https://raw.githubusercontent.com/khlaifiabilel/real-time-object-detector/master/MobileNetSSD_deploy.prototxt.txt' \
+            -o "$MODEL_DIR/MobileNetSSD_deploy.prototxt.txt"
+          curl --fail --location --retry 4 \
+            'https://huggingface.co/spaces/yst990102/object-detection/resolve/main/ssd_files/MobileNetSSD_deploy.caffemodel?download=true' \
+            -o "$MODEL_DIR/MobileNetSSD_deploy.caffemodel"
+          test -s "$MODEL_DIR/MobileNetSSD_deploy.prototxt.txt"
+          test "$(stat -c%s "$MODEL_DIR/MobileNetSSD_deploy.caffemodel")" -gt 20000000
+
+      - name: Download OpenCV Android SDK 4.10.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 4 \
+            -o /tmp/opencv-android.zip \
+            'https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-android-sdk.zip'
+          mkdir -p "$RUNNER_TEMP/opencv"
+          unzip -q /tmp/opencv-android.zip -d "$RUNNER_TEMP/opencv"
+          OPENCV_SDK="$(find "$RUNNER_TEMP/opencv" -type d -name 'sdk' | head -1)"
+          test -d "$OPENCV_SDK/native/libs/arm64-v8a"
+          echo "OPENCV_DIR=$OPENCV_SDK/native/jni" >> "$GITHUB_ENV"
+          echo "opencvDir=$OPENCV_SDK/native/jni" >> "$GITHUB_ENV"
+
+      - name: Sanity checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f app/src/main/cpp/main.cpp
+          test -f app/src/main/AndroidManifest.xml
+          test -f shared/network/robot_control_client.cpp
+          test -f shared/vesc/vesc_protocol.cpp
+          test -f app/src/main/cpp/camera_engine.cpp
+          test -f app/src/main/cpp/vesc_android_transport.cpp
+          grep -q 'statusPanelPinned' app/src/main/cpp/main.cpp
+          grep -q 'function_drawer' app/src/main/cpp/main.cpp
+          grep -q 'BLUETOOTH_CONNECT' app/src/main/AndroidManifest.xml
+          grep -q "versionName '2.9.10" app/build.gradle
+
+      - name: Build release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/30.0.16248370"
+          gradle \
+            -p "$GITHUB_WORKSPACE" \
+            -PopencvDir="$OPENCV_DIR" \
+            :app:assembleRelease \
+            --stacktrace \
+            --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Diplomka-Android-2.9.10-ARM64
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
